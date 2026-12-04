@@ -49,8 +49,10 @@ $thumbnail = $lock->once(
 **How it works.** `exists` is asked **before** any lock is taken, so a caller
 arriving after the work is done never touches Redis for one. Returning `null`
 means "not there yet". A waiter asks `exists` again after every wake-up; when
-the holder died or produced nothing, it races for the lock, ten attempts at
-most, and then produces the thing itself. `make` is handed a
+the holder died or produced nothing, it races for the lock. A race lost to
+another waiter costs it nothing: only a wait that ran its whole time with the
+lock still held is counted, and after ten of those it produces the thing
+itself. `make` is handed a
 [`KeepAlive`](#keepalive-work-that-outlasts-the-lock). A lock that cannot be
 reached does not stop the work: the thing is produced unprotected and a
 warning says so.
@@ -102,7 +104,10 @@ So the wake-up pays here too, which is the reason this is worth having beside
 computes anyway, because a duplicated computation beats a failed request; a
 caller who asked that two workers never run something at once would rather hear
 that it did not run, so an unreachable lock, or one still held after ten
-attempts, is a `LockUnavailable`.
+waits that ran their whole time, is a `LockUnavailable`. A wait that a release
+ended is not one of the ten, however often another waiter then takes the lock
+first: every such wait means a holder finished, so a queue of any length is
+served in turn.
 
 **What `symfony/lock` still does better:** it **releases on destruct**, so a
 process that `exit()`s or fatals mid-section hands the lock back at shutdown,

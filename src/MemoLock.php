@@ -107,13 +107,27 @@ final class MemoLock implements Election
     private const WAKE_MESSAGE = '1';
 
     /**
-     * How many times once() and exclusively() wait and try again before they
-     * give up. That is enough to outlast a holder that died while holding the
-     * lock, and few enough that a lock nobody releases does not keep the
-     * caller looping forever. The cache wrapper counts only the rounds in
-     * which Redis could not say whether the lock was there (see __invoke()).
+     * How many waits without news once() and exclusively() sit through before
+     * they give up: waits that ran their whole time with the lock still held,
+     * or in which Redis could not say whether it was there. That is enough to
+     * outlast a holder that died while holding the lock, and few enough that
+     * a lock nobody releases does not keep the caller looping forever. A wait
+     * that ended because the lock was released is not counted, however often
+     * another waiter takes the lock first: each such wait means a holder
+     * finished, so a queue of any length empties. The cache wrapper counts
+     * only the rounds in which Redis could not say (see __invoke()).
      */
     private const ATTEMPTS = 10;
+
+    /**
+     * What a wait ended with (see wait()). BLIND: Redis could not say, on the
+     * first look, whether the lock is there. OVER: the time ran out with the
+     * lock still held, or Redis stopped answering during the wait. NEWS: the
+     * lock was gone, or a wake-up message came.
+     */
+    private const WAIT_BLIND = 0;
+    private const WAIT_OVER = 1;
+    private const WAIT_NEWS = 2;
 
     /**
      * How long one SUBSCRIBE listens before the waiter checks the lock again.
@@ -254,8 +268,9 @@ final class MemoLock implements Election
         [$lockKey, $channel] = $this->keysFor($key);
         $token = bin2hex(random_bytes(16));
         $until = Deadline::beforeMaxExecutionTime();
+        $attempt = 0;
 
-        for ($attempt = 0; $attempt < self::ATTEMPTS; ++$attempt) {
+        while (true) {
             try {
                 $acquired = $this->acquire($lockKey, $token, $logger, giveBackNow: true);
             } catch (\Throwable $e) {
@@ -273,7 +288,7 @@ final class MemoLock implements Election
             }
 
             $logger?->info('"{key}" is held elsewhere, waiting for it', ['key' => $key]);
-            $this->wait($lockKey, $channel, $logger, $until);
+            $outcome = $this->wait($lockKey, $channel, $logger, $until);
 
             if (null !== $until && microtime(true) >= $until) {
                 // max_execution_time is a second away and the lock is still
@@ -281,9 +296,13 @@ final class MemoLock implements Election
                 // running beside the holder
                 throw new LockUnavailable(\sprintf('"%s" is still held, and max_execution_time is a second away.', $key));
             }
-        }
 
-        throw new LockUnavailable(\sprintf('"%s" was still held after %d attempts.', $key, self::ATTEMPTS));
+            // a wait the release ended is not counted: if another waiter then
+            // takes the lock first, this one lost a race, not an attempt
+            if (self::WAIT_NEWS !== $outcome && ++$attempt >= self::ATTEMPTS) {
+                throw new LockUnavailable(\sprintf('"%s" was still held after %d attempts.', $key, self::ATTEMPTS));
+            }
+        }
     }
 
     /**
@@ -340,8 +359,9 @@ final class MemoLock implements Election
         [$lockKey, $channel] = $this->keysFor($key);
         $token = bin2hex(random_bytes(16));
         $until = Deadline::beforeMaxExecutionTime();
+        $attempt = 0;
 
-        for ($attempt = 0; $attempt < self::ATTEMPTS; ++$attempt) {
+        while (true) {
             try {
                 $acquired = $this->acquire($lockKey, $token, $logger, giveBackNow: false);
             } catch (\Throwable $e) {
@@ -370,7 +390,7 @@ final class MemoLock implements Election
             }
 
             $logger?->info('"{key}" is being produced, waiting for the holder', ['key' => $key]);
-            $this->wait($lockKey, $channel, $logger, $until);
+            $outcome = $this->wait($lockKey, $channel, $logger, $until);
 
             $produced = self::look($exists);
 
@@ -388,14 +408,18 @@ final class MemoLock implements Election
                 return $produced;
             }
 
+            // a wait the release ended is not counted: if another waiter then
+            // takes the lock first, this one lost a race, not an attempt
+            if (self::WAIT_NEWS !== $outcome && ++$attempt >= self::ATTEMPTS) {
+                $logger?->warning('Gave up waiting for "{key}", producing it anyway', ['key' => $key]);
+
+                return $make(KeepAlive::unheld($key));
+            }
+
             // still not there: the holder died, finished without making it,
             // or is still working. Go round again: take the lock, or wait
             $logger?->info('"{key}" still missing after the lock was released, retrying', ['key' => $key]);
         }
-
-        $logger?->warning('Gave up waiting for "{key}", producing it anyway', ['key' => $key]);
-
-        return $make(KeepAlive::unheld($key));
     }
 
     /**
@@ -574,7 +598,7 @@ final class MemoLock implements Election
             }
 
             $logger?->info('Item "{key}" is locked, waiting for the holder', ['key' => $key]);
-            $told = $this->wait($lockKey, $channel, $logger, $until);
+            $told = self::WAIT_BLIND !== $this->wait($lockKey, $channel, $logger, $until);
 
             if (null !== $until && microtime(true) >= $until) {
                 // max_execution_time is a second away: compute now without the
@@ -835,8 +859,10 @@ final class MemoLock implements Election
 
     /**
      * Waits until the holder releases the lock, for at most $waitTimeoutMs,
-     * and never past $until. Returns false when Redis could not say, on the
-     * first look, whether the lock is there at all (see __invoke()).
+     * and never past $until. Returns what the wait ended with, one of the
+     * WAIT_* constants: WAIT_BLIND when Redis could not say, on the first
+     * look, whether the lock is there at all (see __invoke()); WAIT_NEWS when
+     * the lock was gone or a wake-up message came; WAIT_OVER otherwise.
      *
      * It waits in slices. Before each SUBSCRIBE it checks the lock. If the
      * lock is already gone, nobody is left to send a message, so it returns at
@@ -853,7 +879,7 @@ final class MemoLock implements Election
      * one node of the cluster does listen for slices, and still hears the
      * wake-up: the cluster passes a PUBLISH on to every node.
      */
-    private function wait(string $lockKey, string $channel, ?LoggerInterface $logger, ?float $until = null): bool
+    private function wait(string $lockKey, string $channel, ?LoggerInterface $logger, ?float $until = null): int
     {
         $deadline = microtime(true) + $this->waitTimeoutMs / 1000;
 
@@ -868,17 +894,22 @@ final class MemoLock implements Election
             return $this->poll($lockKey, $deadline, $logger);
         }
 
-        $told = null;
+        $first = true;
 
         while (true) {
             $remaining = $this->remaining($lockKey, $logger);
-            $told ??= false !== $remaining;
 
-            if (null === $remaining || false === $remaining) {
-                // the lock is gone, or Redis cannot be asked: either way there
-                // is nothing to wait for
-                return $told;
+            if (null === $remaining) {
+                // the lock is gone: there is nothing to wait for
+                return self::WAIT_NEWS;
             }
+
+            if (false === $remaining) {
+                // Redis cannot be asked: nothing to wait for either
+                return $first ? self::WAIT_BLIND : self::WAIT_OVER;
+            }
+
+            $first = false;
 
             // one slice, or less when the deadline is closer
             $slice = min(($deadline - microtime(true)) * 1000, self::WAKE_SLICE_MS);
@@ -890,23 +921,26 @@ final class MemoLock implements Election
             }
 
             if ($slice <= 0) {
-                return $told;
+                return self::WAIT_OVER;
             }
 
             $subscriber = $this->subscriber($logger);
 
             if (null === $subscriber) {
                 // nothing to listen on, or nothing that listens for a slice:
-                // look at the lock on a timer for the rest of the wait
-                $this->poll($lockKey, $deadline, $logger);
-
-                return $told;
+                // look at the lock on a timer for the rest of the wait. The
+                // first look was answered above, so the wait was not blind
+                return self::WAIT_NEWS === $this->poll($lockKey, $deadline, $logger) ? self::WAIT_NEWS : self::WAIT_OVER;
             }
 
             // stop when the message came or the time is up; otherwise check
             // the lock again
-            if ($this->listen($subscriber, $channel, $slice, $logger) || microtime(true) >= $deadline) {
-                return $told;
+            if ($this->listen($subscriber, $channel, $slice, $logger)) {
+                return self::WAIT_NEWS;
+            }
+
+            if (microtime(true) >= $deadline) {
+                return self::WAIT_OVER;
             }
         }
     }
@@ -1030,12 +1064,13 @@ final class MemoLock implements Election
      * $pollIntervalMs whether the lock key still exists, until it is gone or
      * $deadline passes. The value is still computed once, but a waiter
      * notices the release up to $pollIntervalMs late instead of being woken
-     * by a message. Returns false when the first check could not say
-     * whether the lock is there.
+     * by a message. Returns what the wait ended with, as wait() does:
+     * WAIT_BLIND when the first check could not say whether the lock is
+     * there.
      */
-    private function poll(string $lockKey, float $deadline, ?LoggerInterface $logger): bool
+    private function poll(string $lockKey, float $deadline, ?LoggerInterface $logger): int
     {
-        $told = null;
+        $first = true;
 
         while (($left = $deadline - microtime(true)) > 0) {
             // the last sleep ends at the deadline, not after it
@@ -1048,14 +1083,19 @@ final class MemoLock implements Election
             }
 
             $held = true === $exists || (\is_int($exists) && $exists > 0);
-            $told ??= $held || 0 === $exists;
 
             if (!$held) {
                 // gone, or Redis cannot be asked: stop waiting
-                return $told;
+                if (0 === $exists) {
+                    return self::WAIT_NEWS;
+                }
+
+                return $first ? self::WAIT_BLIND : self::WAIT_OVER;
             }
+
+            $first = false;
         }
 
-        return $told ?? true;
+        return self::WAIT_OVER;
     }
 }

@@ -97,6 +97,51 @@ final class MemoLockExclusivelyTest extends TestCase
         self::assertGreaterThan(200, $waited, 'it waited for the holder instead of running beside it');
     }
 
+    public function testAQueueLongerThanTheAttemptsStillRunsEveryWorkerInTurn(): void
+    {
+        if (!\function_exists('proc_open')) {
+            self::markTestSkipped('proc_open() is needed to start the workers.');
+        }
+
+        // more waiters than a waiter has attempts: every release wakes them
+        // all and one takes the lock. The others lost a race, not an attempt
+        $workers = 16;
+        $key = 'memolock-queue'.bin2hex(random_bytes(3));
+        // far enough ahead for every process to have started
+        $startAt = microtime(true) + 1.5;
+        $processes = [];
+
+        for ($i = 0; $i < $workers; ++$i) {
+            $process = proc_open(
+                [\PHP_BINARY, __DIR__.'/Fixtures/exclusive-worker.php', $key, \sprintf('%.6F', $startAt), '40'],
+                [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                null,
+                ['REDIS_DSN' => Connection::dsn()] + getenv(),
+            );
+            self::assertIsResource($process);
+            $processes[] = [$process, $pipes];
+        }
+
+        $ran = 0;
+
+        foreach ($processes as [$process, $pipes]) {
+            $output = stream_get_contents($pipes[1]);
+            $errors = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($process);
+
+            $answer = json_decode((string) $output, true);
+            self::assertIsArray($answer, 'a worker failed: '.$output.$errors);
+            self::assertTrue($answer['ran'] ?? null, 'a worker gave up: '.$output);
+            ++$ran;
+        }
+
+        self::assertSame($workers, $ran);
+        self::assertFalse($this->redis->get($key.':overlaps'), 'and no two of them ran at once');
+    }
+
     public function testItThrowsRatherThanRunningWhenTheLockIsUnreachable(): void
     {
         $lock = MemoLock::fromDsn('redis://127.0.0.1:1', lockTtlMs: 1_000, waitTimeoutMs: 50);

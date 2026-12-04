@@ -416,9 +416,10 @@ $thumbnail = $lock->once(
 
 A plain critical section, for when the waiters want the lock rather than a
 result. Unlike everything else here, it throws: an unreachable lock, or one
-still held after ten attempts, is a `LockUnavailable`, since a caller who
-asked that two workers never run something at once would rather hear that it
-did not run.
+still held after ten waits that ran their whole time, is a `LockUnavailable`,
+since a caller who asked that two workers never run something at once would
+rather hear that it did not run. A wait that a release ended is not counted,
+so a queue of any length is served in turn.
 
 ```php
 use Artigo\Cache\Exception\LockUnavailable;

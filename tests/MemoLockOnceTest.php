@@ -115,6 +115,40 @@ final class MemoLockOnceTest extends TestCase
         self::assertSame(0, $made, 'the waiter took the winner\'s result instead of repeating the work');
     }
 
+    public function testAWaiterThatKeepsLosingTheRaceWaitsItsTurn(): void
+    {
+        $lock = $this->lock(waitTimeoutMs: 200);
+        $redis = $this->redis;
+        $held = 'memolock:lock:'.self::tagFor('thumbnail:9');
+        $taken = 0;
+        $made = 0;
+        $besideAHolder = null;
+
+        $value = $lock->once(
+            'thumbnail:9',
+            // more often than a waiter has attempts, another worker is faster:
+            // it holds the lock for a moment and leaves without the thing
+            exists: static function () use ($redis, $held, &$taken): ?string {
+                if ($taken < 12) {
+                    ++$taken;
+                    $redis->set($held, 'another-workers-token', ['PX' => 20]);
+                }
+
+                return null;
+            },
+            make: static function () use ($redis, $held, &$made, &$besideAHolder): string {
+                ++$made;
+                $besideAHolder = 'another-workers-token' === $redis->get($held);
+
+                return 'made-in-turn.png';
+            },
+        );
+
+        self::assertSame('made-in-turn.png', $value);
+        self::assertSame(1, $made);
+        self::assertFalse($besideAHolder, 'it lost twelve races, not its attempts: it made the thing with the lock, not beside a holder');
+    }
+
     public function testTheLockIsHandedBackWhenProducingThrows(): void
     {
         $lock = $this->lock();
