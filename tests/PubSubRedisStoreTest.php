@@ -298,12 +298,55 @@ final class PubSubRedisStoreTest extends TestCase
         self::assertSame(['lock:wake:pubsub-store-answered'], $redis->published);
     }
 
+    public function testALockInItsLastMillisecondIsListenedForNoLongerThanItCanLive(): void
+    {
+        // PTTL rounds down: the lock answers 0, then expires without a
+        // wake-up
+        $waited = $this->waitBehind('pubsub-store-last-millisecond', 0);
+
+        self::assertLessThan(90, $waited, 'about 25 ms past the lock\'s end, not a whole slice of 100 ms');
+    }
+
+    public function testALockWithoutAnExpiryIsListenedForAWholeSlice(): void
+    {
+        // the lock answers -1, then is gone without a wake-up
+        $waited = $this->waitBehind('pubsub-store-no-expiry', -1);
+
+        self::assertGreaterThanOrEqual(80, $waited, 'nothing says when it ends, so the whole slice of 100 ms');
+    }
+
     /**
      * Another process's lock on $name, for $ttl seconds; nothing releases it.
      */
     public function hold(string $name, float $ttl): void
     {
         (new RedisStore($this->redis, $ttl))->save(new Key($name));
+    }
+
+    /**
+     * Takes $name with a blocking save behind another process's lock whose
+     * first PTTL answers $pttl, and which is gone right after it. Returns
+     * how long that took, in milliseconds.
+     */
+    private function waitBehind(string $name, int $pttl): float
+    {
+        $this->hold($name, 30.0);
+
+        $redis = ExpiringRedis::fromDsn();
+        $redis->expireAfterLook($name, $pttl);
+        // opened before the clock starts, so that only the wait is measured
+        $subscriber = Connection::openSingleNode();
+        $store = new PubSubRedisStore($redis, static fn (): \Redis|\Relay\Relay => $subscriber, 5.0, 5_000);
+        $key = new Key($name);
+
+        $startedAt = hrtime(true);
+        $store->waitAndSave($key);
+        $waited = (hrtime(true) - $startedAt) / 1e6;
+
+        self::assertTrue($store->exists($key), 'the lock was taken once it was gone');
+        self::assertTrue($redis->looked(), 'the waiter asked how long the lock lives');
+
+        return $waited;
     }
 
     /**

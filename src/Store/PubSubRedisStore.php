@@ -287,8 +287,9 @@ final class PubSubRedisStore extends RedisStore implements BlockingStoreInterfac
     }
 
     /**
-     * How long the lock has left to live, in milliseconds. 0 when it has no
-     * expiry. Null when it is gone, or when Redis cannot be asked.
+     * How long the lock has left to live, in milliseconds: at least 1 for a
+     * lock that has an expiry, 0 for one that has none. Null when it is gone,
+     * or when Redis cannot be asked.
      */
     private function remaining(string $lockKey): ?int
     {
@@ -302,7 +303,9 @@ final class PubSubRedisStore extends RedisStore implements BlockingStoreInterfac
             return null;
         }
 
-        return max(0, $ttl);
+        // PTTL rounds down: a lock in its last millisecond answers 0, and
+        // only -1 means no expiry
+        return -1 === $ttl ? 0 : max(1, $ttl);
     }
 
     /**

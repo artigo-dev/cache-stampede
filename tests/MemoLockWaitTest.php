@@ -147,6 +147,49 @@ final class MemoLockWaitTest extends TestCase
         self::assertLessThan(5.0, microtime(true) - $startedAt, 'ten waits of 50 ms, not ten polls of two seconds');
     }
 
+    public function testALockInItsLastMillisecondIsListenedForNoLongerThanItCanLive(): void
+    {
+        // PTTL rounds down: the lock answers 0, then expires without a
+        // wake-up
+        $waited = $this->waitBehind('last-millisecond', 0);
+
+        self::assertLessThan(90, $waited, 'about 25 ms past the lock\'s end, not a whole slice of 100 ms');
+    }
+
+    public function testALockWithoutAnExpiryIsListenedForAWholeSlice(): void
+    {
+        // the lock answers -1, then is gone without a wake-up
+        $waited = $this->waitBehind('no-expiry', -1);
+
+        self::assertGreaterThanOrEqual(80, $waited, 'nothing says when it ends, so the whole slice of 100 ms');
+    }
+
+    /**
+     * Runs exclusively() behind another worker's lock whose first PTTL
+     * answers $pttl, and which is gone right after it. Returns how long that
+     * took, in milliseconds.
+     */
+    private function waitBehind(string $key, int $pttl): float
+    {
+        $lockKey = $this->lockKeyFor($key);
+        $this->redis->set($lockKey, 'another-workers-token', ['PX' => 30_000]);
+
+        $redis = ExpiringRedis::fromDsn();
+        $redis->expireAfterLook($lockKey, $pttl);
+        // opened before the clock starts, so that only the wait is measured
+        $subscriber = Connection::openSingleNode();
+        $lock = new MemoLock($redis, static fn (): \Redis|\Relay\Relay => $subscriber, lockTtlMs: 5_000, waitTimeoutMs: 5_000);
+
+        $startedAt = hrtime(true);
+        $ran = $lock->exclusively($key, static fn (): string => 'ran');
+        $waited = (hrtime(true) - $startedAt) / 1e6;
+
+        self::assertSame('ran', $ran);
+        self::assertTrue($redis->looked(), 'the waiter asked how long the lock lives');
+
+        return $waited;
+    }
+
     private function pool(int $waitTimeoutMs): RedisAdapter
     {
         $pool = new RedisAdapter($this->redis, 'memolock-wait-test');

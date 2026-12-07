@@ -946,9 +946,10 @@ final class MemoLock implements Election
     }
 
     /**
-     * How long the lock has left to live, in milliseconds. 0 when it has no
-     * expiry. Null when it is gone; false when Redis cannot be asked, or
-     * answers something that is no time to live.
+     * How long the lock has left to live, in milliseconds: at least 1 for a
+     * lock that has an expiry, 0 for one that has none. Null when it is gone;
+     * false when Redis cannot be asked, or answers something that is no time
+     * to live.
      */
     private function remaining(string $lockKey, ?LoggerInterface $logger): int|false|null
     {
@@ -962,7 +963,13 @@ final class MemoLock implements Election
             return false;
         }
 
-        return -2 === $ttl ? null : max(0, $ttl);
+        if (-2 === $ttl) {
+            return null;
+        }
+
+        // PTTL rounds down: a lock in its last millisecond answers 0, and
+        // only -1 means no expiry
+        return -1 === $ttl ? 0 : max(1, $ttl);
     }
 
     /**
